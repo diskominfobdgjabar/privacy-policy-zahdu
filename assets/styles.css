@@ -77,6 +77,12 @@ body {
   left: var(--space-4);
 }
 
+.skip-link:hover,
+.skip-link:active {
+  background: var(--color-accent-dark);
+  color: var(--color-on-accent);
+}
+
 .page-shell {
   width: 100%;
   max-width: 1120px;
@@ -206,6 +212,10 @@ a:hover {
   color: var(--color-accent-dark);
 }
 
+a:active {
+  color: var(--color-ink);
+}
+
 a:focus-visible,
 .btn:focus-visible,
 .skip-link:focus-visible {
@@ -228,6 +238,7 @@ code {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  text-align: center;
   min-height: 44px;
   padding: var(--space-3) var(--space-5);
   border-radius: var(--radius-sm);

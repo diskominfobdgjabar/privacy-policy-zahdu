@@ -219,9 +219,122 @@ class VerifySiteMutationTests(unittest.TestCase):
             missing_errors = verify_site.verify_live_site(f"http://127.0.0.1:{port}/nonexistent")
             self.assertEqual(len(missing_errors), 2)
             self.assertTrue(all("HTTP 404" in e for e in missing_errors), missing_errors)
+            # Wrong <title> is rejected
+            bad_root = self.site_root / "serve" / "wrong-title"
+            bad_root.mkdir()
+            (bad_root / "index.html").write_text("<html><head><title>Wrong App</title></head></html>", encoding="utf-8")
+            (bad_root / "account-deletion.html").write_text(
+                "<html><head><title>Wrong Deletion</title></head></html>", encoding="utf-8"
+            )
+            title_errors = verify_site.verify_live_site(f"http://127.0.0.1:{port}/wrong-title")
+            self.assertEqual(len(title_errors), 2)
+            self.assertTrue(all("expected title" in e for e in title_errors), title_errors)
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_live_mode_rejects_non_http_schemes_and_invalid_urls(self) -> None:
+        for bad_url in (
+            f"file://{self.site_root.as_posix()}",
+            "ftp://example.com/privacy-policy-zahdu",
+            "data:text/html,<title>x</title>",
+            "diskominfobdgjabar.github.io/privacy-policy-zahdu",
+            "not-a-url",
+        ):
+            with self.subTest(bad_url=bad_url):
+                errors = verify_site.verify_live_site(bad_url)
+                self.assertEqual(len(errors), 1)
+                self.assertIn("http:// or https://", errors[0])
+        self.assertEqual(verify_site.main(["--live", "file:///etc/passwd"]), 1)
+
+    def test_rejects_css_comment_bypass_in_url(self) -> None:
+        css = self.site_root / "assets" / "styles.css"
+        css.write_text(
+            css.read_text(encoding="utf-8") + "\nbody { background: url(/*x*/https://cdn.evil.test/bg.png); }\n",
+            encoding="utf-8",
+        )
+        code, errors = self._run_verifier()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("external CDN reference forbidden in CSS" in e for e in errors), errors)
+
+    def test_rejects_mailto_blind_spots(self) -> None:
+        # 1. Zero mailto anchors
+        path = self.site_root / "account-deletion.html"
+        original = path.read_text(encoding="utf-8")
+        no_mailto = original.replace('href="mailto:android@diskominfo.bandung.go.id?subject=Account%20Deletion%20Request%20-%20Zahdu"', 'href="#how-to-request"')
+        no_mailto = no_mailto.replace('href="mailto:android@diskominfo.bandung.go.id"', 'href="#need-help"')
+        path.write_text(no_mailto, encoding="utf-8")
+        code, errors = self._run_verifier()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("missing official mailto:" in e for e in errors), errors)
+
+        # 2. Empty ?subject=
+        path.write_text(
+            original.replace("?subject=Account%20Deletion%20Request%20-%20Zahdu", "?subject="),
+            encoding="utf-8",
+        )
+        code2, errors2 = self._run_verifier()
+        self.assertEqual(code2, 1)
+        self.assertTrue(any("non-empty" in e for e in errors2), errors2)
+
+        # 3. '+' encoded space in mailto query (RFC 6068 violation)
+        path.write_text(
+            original.replace("Account%20Deletion%20Request%20-%20Zahdu", "Account+Deletion+Request+-+Zahdu"),
+            encoding="utf-8",
+        )
+        code3, errors3 = self._run_verifier()
+        self.assertEqual(code3, 1)
+        self.assertTrue(any("'%20' instead of '+'" in e for e in errors3), errors3)
+
+    def test_rejects_broken_fragment_missing_charset_viewport_and_nested_aside(self) -> None:
+        path = self.site_root / "account-deletion.html"
+        original = path.read_text(encoding="utf-8")
+
+        path.write_text(original.replace('id="main-content"', ""), encoding="utf-8")
+        code, errors = self._run_verifier()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("broken in-page anchor target '#main-content'" in e for e in errors), errors)
+
+        path.write_text(original.replace('<meta charset="utf-8" />', ""), encoding="utf-8")
+        code2, errors2 = self._run_verifier()
+        self.assertEqual(code2, 1)
+        self.assertTrue(any('charset="utf-8"' in e for e in errors2), errors2)
+
+        path.write_text(original.replace('name="viewport"', 'data-removed="1"'), encoding="utf-8")
+        code3, errors3 = self._run_verifier()
+        self.assertEqual(code3, 1)
+        self.assertTrue(any('name="viewport"' in e for e in errors3), errors3)
+
+        # Nested <aside> inside <header>
+        idx = self.site_root / "index.html"
+        idx_orig = idx.read_text(encoding="utf-8")
+        idx.write_text(
+            idx_orig.replace('<div class="hero hero-split">', '<header class="hero hero-split">').replace(
+                "        </aside>\n      </div>", "        </aside>\n      </header>"
+            ).replace("<header class=\"card span-8\">", "<div class=\"card span-8\">").replace(
+                "        </header>\n\n        <aside", "        </div>\n\n        <aside"
+            ),
+            encoding="utf-8",
+        )
+        code4, errors4 = self._run_verifier()
+        self.assertEqual(code4, 1)
+        self.assertTrue(any("must not be nested inside <header>" in e for e in errors4), errors4)
+
+    def test_rejects_pages_traversal_and_relative_target_blank_without_rel(self) -> None:
+        errors = verify_site.verify_site(self.site_root, ("../outside.html",))
+        self.assertTrue(any("escapes repository root" in e for e in errors), errors)
+
+        path = self.site_root / "account-deletion.html"
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                '<a class="btn btn-secondary" href="./index.html"',
+                '<a class="btn btn-secondary" href="./index.html" target="_blank"',
+            ),
+            encoding="utf-8",
+        )
+        code, rel_errors = self._run_verifier()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("noopener noreferrer" in e for e in rel_errors), rel_errors)
 
 
 if __name__ == "__main__":

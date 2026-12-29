@@ -18,10 +18,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
 MAX_PAGE_PAYLOAD_BYTES = 204_800  # 200 KiB ceiling (CON-001)
+MAX_LIVE_RESPONSE_BYTES = 1_048_576  # 1 MiB response cap for --live (CWE-400)
 DEFAULT_PAGES = ("index.html", "account-deletion.html")
 OFFICIAL_EMAIL = "android@diskominfo.bandung.go.id"
 PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=id.codelite.zahdu"
 EXTERNAL_URL_PREFIXES = ("http://", "https://", "//")
+CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 CSS_EXTERNAL_REF_RE = re.compile(
     r"""(?:@import\s+(?:url\()?['"]?\s*(?:https?:|//)|url\(\s*['"]?\s*(?:https?:|//))""",
     re.IGNORECASE,
@@ -101,10 +103,23 @@ class SiteHTMLInspector(HTMLParser):
         self.images: List[Dict[str, Optional[str]]] = []
         self.meta_by_name: Dict[str, str] = {}
         self.meta_by_property: Dict[str, str] = {}
+        self.meta_charset: Optional[str] = None
+        self.element_ids: set[str] = set()
+        self.header_depth = 0
+        self.aside_in_header = False
+        self.has_doctype = False
         self.first_focusable_tag: Optional[Tuple[str, Dict[str, Optional[str]]]] = None
+
+    def handle_decl(self, decl: str) -> None:
+        if decl.strip().lower() == "doctype html":
+            self.has_doctype = True
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         attr_map = {k.lower(): v for k, v in attrs}
+
+        elem_id = (attr_map.get("id") or "").strip()
+        if elem_id:
+            self.element_ids.add(elem_id)
 
         if "style" in attr_map:
             self.inline_style_tags.append(tag)
@@ -123,6 +138,8 @@ class SiteHTMLInspector(HTMLParser):
             self.style_tags += 1
             self._in_ignored_text = True
         elif tag == "meta":
+            if attr_map.get("charset"):
+                self.meta_charset = (attr_map.get("charset") or "").strip().lower()
             content = (attr_map.get("content") or "").strip()
             if attr_map.get("name"):
                 self.meta_by_name[attr_map["name"].lower()] = content
@@ -141,6 +158,10 @@ class SiteHTMLInspector(HTMLParser):
             self.images.append(attr_map)
         elif tag in ("header", "main", "footer", "nav", "aside"):
             self.landmarks.append(tag)
+            if tag == "header":
+                self.header_depth += 1
+            elif tag == "aside" and self.header_depth > 0:
+                self.aside_in_header = True
         elif re.fullmatch(r"h[1-6]", tag):
             level = int(tag[1])
             self.headings.append(level)
@@ -152,6 +173,8 @@ class SiteHTMLInspector(HTMLParser):
             self._in_title = False
         elif tag in ("script", "style"):
             self._in_ignored_text = False
+        elif tag == "header" and self.header_depth > 0:
+            self.header_depth -= 1
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
@@ -190,12 +213,13 @@ def resolve_relative_asset(root: Path, page_path: Path, ref: str) -> Tuple[Optio
 
 
 def verify_css_file(css_path: Path) -> List[str]:
-    """Ensure stylesheet has zero external CDN references and required WCAG rules."""
+    """Ensure stylesheet has zero external CDN references (even around comments) and required WCAG rules."""
     errors: List[str] = []
     if not css_path.is_file():
         return [f"Missing stylesheet: {css_path}"]
     content = css_path.read_text(encoding="utf-8")
-    matches = CSS_EXTERNAL_REF_RE.findall(content)
+    cleaned = CSS_COMMENT_RE.sub("", content)
+    matches = CSS_EXTERNAL_REF_RE.findall(cleaned)
     if matches:
         errors.append(
             f"{css_path.name}: external CDN reference forbidden in CSS (CON-001): {matches[0]!r}"
@@ -211,22 +235,11 @@ def verify_css_file(css_path: Path) -> List[str]:
     return errors
 
 
-def verify_html_page(root: Path, page_name: str) -> List[str]:
-    """Run structural, metadata, asset, link, security, and payload checks on one HTML page."""
+def verify_head_metadata(page_name: str, inspector: SiteHTMLInspector) -> List[str]:
+    """Validate doctype, language, title, charset, viewport, and Open Graph metadata (REQ-006)."""
     errors: List[str] = []
-    page_path = root / page_name
-
-    if not page_path.is_file():
-        return [f"{page_name}: file does not exist"]
-
-    raw_bytes = page_path.read_bytes()
-    if len(raw_bytes) == 0:
-        return [f"{page_name}: file is empty (0 bytes)"]
-
-    html_text = raw_bytes.decode("utf-8")
-    inspector = SiteHTMLInspector()
-    inspector.feed(html_text)
-    inspector.close()
+    if not inspector.has_doctype:
+        errors.append(f"{page_name}: missing <!doctype html> declaration")
 
     if inspector.html_lang != "en":
         errors.append(f"{page_name}: expected <html lang=\"en\">, got {inspector.html_lang!r}")
@@ -238,6 +251,12 @@ def verify_html_page(root: Path, page_name: str) -> List[str]:
             f"{page_name}: expected title {EXPECTED_TITLES[page_name]!r}, got {inspector.title!r}"
         )
 
+    if inspector.meta_charset != "utf-8":
+        errors.append(f"{page_name}: missing <meta charset=\"utf-8\"> (REQ-006)")
+
+    if not inspector.meta_by_name.get("viewport"):
+        errors.append(f"{page_name}: missing <meta name=\"viewport\"> (REQ-006)")
+
     if not inspector.meta_by_name.get("description"):
         errors.append(f"{page_name}: missing <meta name=\"description\"> (REQ-006)")
 
@@ -247,24 +266,14 @@ def verify_html_page(root: Path, page_name: str) -> List[str]:
     if not inspector.meta_by_property.get("og:description"):
         errors.append(f"{page_name}: missing <meta property=\"og:description\"> (REQ-006)")
 
-    if inspector.h1_count != 1:
-        errors.append(f"{page_name}: expected exactly 1 <h1>, found {inspector.h1_count}")
+    return errors
 
-    errors.extend(verify_accessibility_structure(page_name, inspector))
 
-    if inspector.scripts:
-        errors.append(f"{page_name}: <script> tags are forbidden (CON-001/CON-003)")
-
-    if inspector.style_tags > 0:
-        errors.append(f"{page_name}: inline <style> blocks forbidden; use ./assets/styles.css")
-
-    if inspector.inline_style_tags:
-        errors.append(f"{page_name}: inline style=\"...\" attributes forbidden on {inspector.inline_style_tags}")
-
-    if inspector.inline_event_handlers:
-        errors.append(f"{page_name}: inline event handlers forbidden: {inspector.inline_event_handlers}")
-
-    referenced_assets: Dict[Path, int] = {page_path.resolve(): len(raw_bytes)}
+def verify_links_and_assets(
+    root: Path, page_path: Path, page_name: str, inspector: SiteHTMLInspector, referenced_assets: Dict[Path, int]
+) -> List[str]:
+    """Validate <link> tags, zero-CDN CSS, and local favicon presence (REQ-005, REQ-006, CON-001)."""
+    errors: List[str] = []
     has_favicon = False
     has_stylesheet = False
 
@@ -295,6 +304,14 @@ def verify_html_page(root: Path, page_name: str) -> List[str]:
     if not has_favicon:
         errors.append(f"{page_name}: missing local favicon <link rel=\"icon\"> (REQ-006)")
 
+    return errors
+
+
+def verify_images(
+    root: Path, page_path: Path, page_name: str, inspector: SiteHTMLInspector, referenced_assets: Dict[Path, int]
+) -> List[str]:
+    """Validate local image resolution, alt text, and proportional intrinsic dimensions (CON-001, CON-003)."""
+    errors: List[str] = []
     for img in inspector.images:
         src = (img.get("src") or "").strip()
         if not src:
@@ -319,8 +336,17 @@ def verify_html_page(root: Path, page_name: str) -> List[str]:
             errors.append(
                 f"{page_name}: emblem '{src}' must use proportional width=\"87\" height=\"72\" (AC-005)"
             )
+    return errors
 
+
+def verify_anchors(
+    root: Path, page_path: Path, page_name: str, inspector: SiteHTMLInspector
+) -> List[str]:
+    """Validate internal/external links, #fragment targets, target=\"_blank\" rel, and mailto: links."""
+    errors: List[str] = []
     anchor_hrefs: List[str] = []
+    mailto_count = 0
+
     for anchor in inspector.anchors:
         href = (anchor.get("href") or "").strip()
         if not href:
@@ -330,22 +356,29 @@ def verify_html_page(root: Path, page_name: str) -> List[str]:
         if href.lower().startswith("javascript:"):
             errors.append(f"{page_name}: javascript: URI forbidden (CON-003)")
             continue
+        if (anchor.get("target") or "").lower() == "_blank":
+            rel_tokens = set((anchor.get("rel") or "").lower().split())
+            if not {"noopener", "noreferrer"}.issubset(rel_tokens):
+                errors.append(
+                    f"{page_name}: target=\"_blank\" link '{href}' missing rel=\"noopener noreferrer\" (CON-003)"
+                )
         if href.startswith("#"):
+            target_id = href[1:]
+            if target_id and target_id not in inspector.element_ids:
+                errors.append(f"{page_name}: broken in-page anchor target '{href}' (CON-002)")
             continue
         if href.lower().startswith("mailto:"):
+            mailto_count += 1
             errors.extend(verify_mailto_href(page_name, href))
             continue
         if is_external_url(href):
-            if (anchor.get("target") or "").lower() == "_blank":
-                rel_tokens = set((anchor.get("rel") or "").lower().split())
-                if not {"noopener", "noreferrer"}.issubset(rel_tokens):
-                    errors.append(
-                        f"{page_name}: external target=\"_blank\" link '{href}' missing rel=\"noopener noreferrer\" (CON-003)"
-                    )
             continue
         _, err = resolve_relative_asset(root, page_path, href)
         if err:
             errors.append(f"{page_name}: {err}")
+
+    if mailto_count == 0:
+        errors.append(f"{page_name}: missing official mailto: link (REQ-004)")
 
     expected_cross = REQUIRED_CROSS_LINKS.get(page_name)
     if expected_cross and expected_cross not in anchor_hrefs:
@@ -354,6 +387,51 @@ def verify_html_page(root: Path, page_name: str) -> List[str]:
     if PLAY_STORE_URL not in anchor_hrefs:
         errors.append(f"{page_name}: missing exact Google Play Store URL '{PLAY_STORE_URL}' (REQ-004)")
 
+    return errors
+
+
+def verify_html_page(root: Path, page_name: str) -> List[str]:
+    """Run structural, metadata, asset, link, security, and payload checks on one HTML page."""
+    root_resolved = root.resolve()
+    page_path = (root / page_name).resolve()
+    try:
+        page_path.relative_to(root_resolved)
+    except ValueError:
+        return [f"{page_name}: page path escapes repository root"]
+
+    if not page_path.is_file():
+        return [f"{page_name}: file does not exist"]
+
+    raw_bytes = page_path.read_bytes()
+    if len(raw_bytes) == 0:
+        return [f"{page_name}: file is empty (0 bytes)"]
+
+    html_text = raw_bytes.decode("utf-8")
+    inspector = SiteHTMLInspector()
+    inspector.feed(html_text)
+    inspector.close()
+
+    errors: List[str] = []
+    errors.extend(verify_head_metadata(page_name, inspector))
+
+    if inspector.h1_count != 1:
+        errors.append(f"{page_name}: expected exactly 1 <h1>, found {inspector.h1_count}")
+
+    errors.extend(verify_accessibility_structure(page_name, inspector))
+
+    if inspector.scripts:
+        errors.append(f"{page_name}: <script> tags are forbidden (CON-001/CON-003)")
+    if inspector.style_tags > 0:
+        errors.append(f"{page_name}: inline <style> blocks forbidden; use ./assets/styles.css")
+    if inspector.inline_style_tags:
+        errors.append(f"{page_name}: inline style=\"...\" attributes forbidden on {inspector.inline_style_tags}")
+    if inspector.inline_event_handlers:
+        errors.append(f"{page_name}: inline event handlers forbidden: {inspector.inline_event_handlers}")
+
+    referenced_assets: Dict[Path, int] = {page_path: len(raw_bytes)}
+    errors.extend(verify_links_and_assets(root, page_path, page_name, inspector, referenced_assets))
+    errors.extend(verify_images(root, page_path, page_name, inspector, referenced_assets))
+    errors.extend(verify_anchors(root, page_path, page_name, inspector))
     errors.extend(verify_content_parity(page_name, html_text, inspector.visible_text))
 
     total_payload = sum(referenced_assets.values())
@@ -385,6 +463,11 @@ def verify_accessibility_structure(page_name: str, inspector: SiteHTMLInspector)
         if required_landmark not in present_landmarks:
             errors.append(f"{page_name}: missing semantic landmark <{required_landmark}> (CON-002)")
 
+    if inspector.aside_in_header:
+        errors.append(
+            f"{page_name}: <aside> (complementary) landmark must not be nested inside <header> (banner) (CON-002)"
+        )
+
     if not inspector.headings:
         errors.append(f"{page_name}: no heading elements found (CON-002)")
     else:
@@ -400,7 +483,7 @@ def verify_accessibility_structure(page_name: str, inspector: SiteHTMLInspector)
 
 
 def verify_mailto_href(page_name: str, href: str) -> List[str]:
-    """Ensure mailto: anchors target OFFICIAL_EMAIL and properly percent-encode subjects."""
+    """Ensure mailto: anchors target OFFICIAL_EMAIL and use RFC 6068 %20 encoding with non-empty subject."""
     errors: List[str] = []
     parsed = urlparse(href)
     recipient = parsed.path.strip().lower()
@@ -409,10 +492,14 @@ def verify_mailto_href(page_name: str, href: str) -> List[str]:
     if parsed.query:
         if " " in parsed.query:
             errors.append(f"{page_name}: raw unencoded space in mailto query '{href}'")
-        params = parse_qs(parsed.query)
+        if "+" in parsed.query:
+            errors.append(f"{page_name}: use '%20' instead of '+' in mailto query '{href}' (RFC 6068)")
+        params = parse_qs(parsed.query, keep_blank_values=True)
         for subject in params.get("subject", []):
-            if "zahdu" not in unquote(subject).lower():
-                errors.append(f"{page_name}: mailto subject must reference 'Zahdu': {subject!r}")
+            if not subject.strip() or "zahdu" not in unquote(subject).lower():
+                errors.append(
+                    f"{page_name}: mailto subject must be non-empty and reference 'Zahdu': {subject!r}"
+                )
     return errors
 
 
@@ -447,23 +534,27 @@ def verify_site(root: Path, pages: Tuple[str, ...]) -> List[str]:
 
 def verify_live_site(base_url: str, timeout: int = 15) -> List[str]:
     """Verify both live public URLs return HTTP 200 with expected titles (REQ-006)."""
-    normalized = base_url.rstrip("/") + "/"
+    normalized = base_url.strip().rstrip("/") + "/"
+    parsed = urlparse(normalized)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return [f"{base_url!r}: --live URL must use http:// or https:// with a valid host"]
+
     targets = (
         ("index.html", normalized),
         ("account-deletion.html", normalized + "account-deletion.html"),
     )
     errors: List[str] = []
     for page_name, url in targets:
-        req = Request(url, headers={"User-Agent": "Zahdu-Compliance-Verifier/1.0"})
         try:
+            req = Request(url, headers={"User-Agent": "Zahdu-Compliance-Verifier/1.0"})
             with urlopen(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", resp.getcode())
-                body = resp.read().decode("utf-8", errors="replace")
+                body = resp.read(MAX_LIVE_RESPONSE_BYTES).decode("utf-8", errors="replace")
         except HTTPError as exc:
             errors.append(f"{url}: HTTP {exc.code} (expected 200)")
             continue
-        except URLError as exc:
-            errors.append(f"{url}: network error ({exc.reason})")
+        except (URLError, ValueError) as exc:
+            errors.append(f"{url}: request error ({exc})")
             continue
 
         if status != 200:
