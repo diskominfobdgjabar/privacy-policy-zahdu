@@ -1,0 +1,8 @@
+# GitHub Pages / Jekyll exclusion list
+# Publishes only index.html, account-deletion.html, and assets/
+exclude:
+  - docs
+  - scripts
+  - CONTEXT.md
+  - README.md
+  - .gitignore
